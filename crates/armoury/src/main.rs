@@ -32,6 +32,7 @@ mod pick;
 mod script;
 mod trust;
 mod ui;
+mod ui_gpui;
 mod ui_model;
 mod update;
 mod watch;
@@ -61,7 +62,15 @@ fn main() {
                 daemon::Start::Manual
             });
         }
-        Action::Ui => ui::run(),
+        Action::Ui => {
+            // The backend switch: the daemon spawns us with ARMOURY_UI_BACKEND
+            // set while the gpui port runs its strangler phase.
+            if std::env::var("ARMOURY_UI_BACKEND").as_deref() == Ok("gpui") {
+                ui_gpui::run();
+            } else {
+                ui::run();
+            }
+        }
         Action::Install => install::install_self(),
         Action::CatalogList(ref url) => catalog_list(url.clone()),
         Action::CatalogInstall(ref id, ref url) => catalog_install(id, url.clone()),

@@ -40,3 +40,13 @@ zip.workspace = true
 image.workspace = true
 # The pipe's security descriptor is built from an SDDL string.
 widestring = "1"
+# The gpui UI bridges its pipe reader thread into the foreground executor with a
+# futures unbounded channel (the never-blocking send keeps the reader honest);
+# gpui brings futures 0.3 into the tree either way.
+futures = "0.3"
+# Phase 3: the gpui UI shell. Windows platform crate directly, NOT through the
+# gpui_platform aggregator (see the workspace comment: exact-pin clash with egui
+# and the duplicate application manifest). The product manifest carries the
+# Common-Controls v6 dependency the gpui import table needs.
+gpui.workspace = true
+gpui_platform_windows.workspace = true

@@ -2900,15 +2900,24 @@ impl App {
 
         // The UI is this same executable, started with `--ui`.
         // CREATE_NO_WINDOW: never flash a console, even in debug builds.
+        //
+        // ARMOURY_UI_BACKEND picks the GUI toolkit while the gpui port runs its
+        // strangler phase: `egui` (the default until parity) or `gpui`. The
+        // variable reaches the child, which reads the same value.
         let exe = std::env::current_exe();
         let Some(exe) = exe.ok() else {
             warn!("cannot resolve own executable path");
             return;
         };
-        match Command::new(&exe)
-            .arg("--ui")
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn() {
+        let backend = std::env::var("ARMOURY_UI_BACKEND").unwrap_or_default();
+        let gpui = backend.eq_ignore_ascii_case("gpui");
+        let mut command = Command::new(&exe);
+        command.arg("--ui").creation_flags(CREATE_NO_WINDOW);
+        if gpui {
+            info!("UI backend: gpui (ARMOURY_UI_BACKEND)");
+            command.env("ARMOURY_UI_BACKEND", "gpui");
+        }
+        match command.spawn() {
             Ok(child) => {
                 info!("spawned UI (pid {}) from {}", child.id(), exe.display());
                 self.ui_child = Some(child);
