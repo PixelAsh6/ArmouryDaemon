@@ -1,0 +1,21 @@
+[package]
+name = "spike"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# Phase 1 feasibility probes for the gpui port. Scratch: this crate leaves the
+# workspace when the spike concludes (go or no-go).
+
+[[bin]]
+name = "gpui-probe"
+path = "src/main.rs"
+
+[dependencies]
+gpui.workspace = true
+gpui_platform_windows.workspace = true
+log.workspace = true
+image.workspace = true
+windows.workspace = true
+
+[build-dependencies]
+embed-resource = "3"
