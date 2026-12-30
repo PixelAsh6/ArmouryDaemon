@@ -17,6 +17,8 @@
 // its submodule paths from its own folder (`src/console_bin/art.rs`) otherwise.
 #[path = "art.rs"]
 mod art;
+#[path = "console_model.rs"]
+mod console_model;
 #[path = "console_ui.rs"]
 mod console_ui;
 #[path = "dpi.rs"]

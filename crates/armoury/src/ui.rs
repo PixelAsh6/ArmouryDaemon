@@ -830,11 +830,15 @@ impl eframe::App for App {
                 let spacing = ui.spacing().item_spacing.x;
                 let browse_w = 76.0;
                 let field_w = (ui.available_width() - browse_w - spacing).max(140.0);
-                ui.add(
+                let field = ui.add(
                     egui::TextEdit::singleline(&mut self.pick_query)
                         .hint_text("type to search running apps…")
                         .desired_width(field_w),
                 );
+                // The running-app walk runs only while this field can show results:
+                // focused (so the first keystroke finds a warm list) or already filtering.
+                let picker_demanded = field.has_focus() || !self.pick_query.trim().is_empty();
+                self.apps_worker.set_demand(picker_demanded);
                 if ui
                     .add_sized(
                         [browse_w, ui.spacing().interact_size.y],
@@ -3785,11 +3789,13 @@ fn read_apps(slot: &AppSlot) -> Option<AppList> {
     slot.lock().unwrap().clone()
 }
 
-/// The worker that keeps the running-app list fresh.
+/// The worker that keeps the running-app list fresh — **while the picker needs it**.
 ///
-/// Building the list costs a process-table walk plus a query per process (~13 ms), and it
-/// is only needed by the add-app picker. So it is built here, on a worker thread, and the
-/// egui thread only reads the latest snapshot - it never waits for the walk.
+/// Building the list costs a process-table walk plus a query per process (~13 ms), and the
+/// only reader is the add-app picker. So the walk runs on a worker thread, the egui thread
+/// only reads the latest snapshot, and the walk happens **only while the picker is
+/// open** (`set_demand`): with the dashboard sitting idle there is no walk at all, which
+/// is most of the UI process's open-state cost.
 ///
 /// The worker stops when the UI closes: it is woken up at once and ends its loop.
 struct AppListWorker {
@@ -3799,23 +3805,34 @@ struct AppListWorker {
     done: Option<crossbeam_channel::Receiver<()>>,
     /// The worker's thread.
     join: Option<thread::JoinHandle<()>>,
+    /// True while the picker can read the list: the worker walks only then.
+    demand: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AppListWorker {
-    /// Start the worker: it publishes a fresh list every `APPS_REFRESH_EVERY`, starting
-    /// right away so the picker is not empty for the first seconds.
+    /// Start the worker. It parks until the picker demands the list, then refreshes it
+    /// every `APPS_REFRESH_EVERY` for as long as the demand lasts.
     fn start(slot: &AppSlot) -> Self {
         let (stop_tx, stop_rx) = crossbeam_channel::bounded(1);
         let (done_tx, done_rx) = crossbeam_channel::bounded(1);
         let slot = Arc::clone(slot);
+        let demand = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let demand_loop = Arc::clone(&demand);
         let join = thread::spawn(move || {
             loop {
+                // Parked: nobody reads the list. The short poll keeps the stop
+                // answer quick and the first walk within ~300 ms of the demand.
+                if !demand_loop.load(std::sync::atomic::Ordering::Relaxed) {
+                    match stop_rx.recv_timeout(Duration::from_millis(300)) {
+                        // Asked to stop, or nobody is listening any more.
+                        Ok(()) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                    }
+                }
                 let list = list_running_apps();
                 publish_apps(&slot, list);
                 match stop_rx.recv_timeout(APPS_REFRESH_EVERY) {
-                    // Asked to stop, or nobody is listening any more.
                     Ok(()) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
-                    // The time is up: refresh again.
                     Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                 }
             }
@@ -3826,7 +3843,15 @@ impl AppListWorker {
             stop: Some(stop_tx),
             done: Some(done_rx),
             join: Some(join),
+            demand,
         }
+    }
+
+    /// Say whether the picker can read the list right now. The worker reacts within
+    /// ~300 ms in either direction.
+    fn set_demand(&self, demanded: bool) {
+        self.demand
+            .store(demanded, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Ask the worker to stop. It is woken up at once.
@@ -6157,13 +6182,22 @@ mod tests {
 
     #[test]
     fn the_running_app_worker_publishes_the_list_and_stops() {
-        // The list is built off the egui thread: the worker publishes it by itself, and
-        // the UI only reads it.
+        // The list is built off the egui thread, and only while the picker demands it:
+        // parked at start, walking when the demand lands, gone when the UI closes.
         let slot: AppSlot = Arc::new(Mutex::new(None));
         let mut worker = AppListWorker::start(&slot);
+        // No demand: no walk. A list here would mean the worker runs while the
+        // dashboard sits idle, which is the cost this shape exists to avoid.
+        thread::sleep(Duration::from_millis(700));
+        assert!(
+            read_apps(&slot).is_none(),
+            "the worker walked without a demand"
+        );
+        // The picker opens: the walk lands within the demand poll's beat.
+        worker.set_demand(true);
         assert!(
             wait_for_apps(&slot, Duration::from_secs(10)),
-            "the worker published no list"
+            "the worker published no list after the demand"
         );
         // The UI closes: the worker must end instead of lingering.
         worker.stop();

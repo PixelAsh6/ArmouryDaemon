@@ -13,7 +13,6 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use armoury_core::config::TrackedApp;
 use armoury_core::protocol::{
     ArtListing, ArtPhoto, ArtSlot, read_msg, write_msg, Request, Response,
 };
@@ -24,6 +23,7 @@ use eframe::egui::epaint::{CornerRadius, Mesh, RectShape};
 use interprocess::local_socket::{prelude::*, ConnectOptions, GenericNamespaced};
 
 use crate::art;
+use crate::console_model::*;
 use crate::pad;
 
 /// The launcher's window is the band itself: a fixed 90% x 35% of the full screen, console style.
@@ -67,21 +67,6 @@ const MUTED: egui::Color32 = egui::Color32::from_rgb(128, 134, 148);
 /// A failed launch: the reason has to stand out against the muted hint line.
 const WARN: egui::Color32 = egui::Color32::from_rgb(255, 138, 122);
 
-const PAD_HINT: &str =
-    "A  open      B  close      X  add app      Y  remove      Down  menu      Left / Right  scroll";
-const KEY_HINT: &str =
-    "Arrows / WASD move · Enter open · Esc close · Delete remove · Down opens the menu";
-const EMPTY_HINT: &str = "No apps yet — press X to add one";
-const LAUNCHING_HINT: &str = "starting…";
-/// The hint line of the ≡ menu.
-const MENU_HINT: &str = "A  choose      B  back      Up / Down  move";
-/// The hint line of the artwork picker.
-const PICKER_HINT: &str =
-    "A  take it      B  back      Left / Right  scroll      Up / Down  slot";
-
-/// The two entries of the ≡ menu.
-const MENU_ENTRIES: [&str; 2] = ["Choose artwork…", "Use automatic again"];
-
 /// The ≡ button's size.
 const MENU_BTN: f32 = 44.0;
 /// The menu panel's width and the height of one entry.
@@ -94,118 +79,6 @@ const THUMB_ICON: (f32, f32) = (132.0, 198.0);
 const THUMB_BG: (f32, f32) = (300.0, 97.0);
 /// The room under a thumbnail for its dimensions and its style.
 const CAPTION_H: f32 = 38.0;
-
-/// How long the band waits for the daemon's answer before it gives up on a launch.
-const LAUNCH_TIMEOUT: Duration = Duration::from_secs(8);
-
-/// The band's launch state: nothing asked for, a launch in flight, or a failure to show.
-#[derive(Debug, Clone, PartialEq)]
-enum Launch {
-    Idle,
-    Pending,
-    Failed(String),
-}
-
-/// What the band is showing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum View {
-    /// The tile strip.
-    Band,
-    /// The ≡ menu.
-    Menu,
-    /// The artwork picker.
-    Picker,
-}
-
-/// The artwork picker: the photos of the focused app, one list per slot.
-struct Picker {
-    /// The slot the user is on.
-    slot: ArtSlot,
-    /// The photos of each slot, once the daemon has answered.
-    lists: HashMap<ArtSlot, ArtListing>,
-    /// The highlighted photo of each slot.
-    sel: HashMap<ArtSlot, usize>,
-    /// A page the console asked for and has not got yet (no repeat requests).
-    asked: Option<(ArtSlot, u32)>,
-    /// The app the picker is for: its name and its exe.
-    target: (String, String),
-    /// A photo is being saved.
-    busy: bool,
-    /// The last thing that happened.
-    note: String,
-    /// The last thing that happened went wrong.
-    note_bad: bool,
-}
-
-impl Picker {
-    /// The photos of the slot the user is on.
-    fn items(&self) -> &[ArtPhoto] {
-        self.lists
-            .get(&self.slot)
-            .map(|l| l.items.as_slice())
-            .unwrap_or(&[])
-    }
-
-    /// The page the slot shows.
-    fn page(&self, slot: ArtSlot) -> u32 {
-        self.lists.get(&slot).map(|l| l.page).unwrap_or(0)
-    }
-}
-
-/// Apply the daemon's answer to a launch request. True = the band closes (the game
-/// started); false = it stays open and shows why the launch failed.
-fn apply_launch_ack(state: &mut Launch, ok: bool, message: String) -> bool {
-    if ok {
-        *state = Launch::Idle;
-        true
-    } else {
-        *state = Launch::Failed(message);
-        false
-    }
-}
-
-/// The hint line, its font size and its colour. A launch in flight and a failed launch
-/// take the line over: the user has to see that the game did not start. The menu and the
-/// picker have their own hints: they say what the keys do there.
-fn hint_line(n: usize, pad: bool, launch: &Launch, view: View) -> (String, f32, egui::Color32) {
-    match view {
-        View::Menu => (MENU_HINT.to_string(), 14.0, MUTED),
-        View::Picker => (PICKER_HINT.to_string(), 14.0, MUTED),
-        View::Band => match launch {
-            Launch::Failed(message) => (shorten(message, 140), 16.0, WARN),
-            Launch::Pending => (LAUNCHING_HINT.to_string(), 16.0, MUTED),
-            Launch::Idle => {
-                let (text, size) = if n == 0 {
-                    (EMPTY_HINT, 18.0)
-                } else if pad {
-                    (PAD_HINT, 14.0)
-                } else {
-                    (KEY_HINT, 14.0)
-                };
-                (text.to_string(), size, MUTED)
-            }
-        },
-    }
-}
-
-enum Ev {
-    Response(Response),
-    Eof,
-}
-
-/// Decoded cover art from the worker: the key plus RGBA pixels (`None` = nothing readable yet).
-struct ArtMsg {
-    key: String,
-    image: Option<(Vec<u8>, u32, u32)>,
-}
-
-/// Extracted exe icon from the worker.
-struct IconMsg {
-    key: String,
-    rgba: Vec<u8>,
-    w: u32,
-    h: u32,
-}
 
 pub fn run() {
     if let Err(e) = armoury_core::logging::init("console") {
@@ -1340,22 +1213,6 @@ fn fetch_thumb(url: &str) -> Option<(Vec<u8>, u32, u32)> {
     Some((rgba.as_raw().clone(), rgba.width(), rgba.height()))
 }
 
-/// Which request "remove" sends for an entry: a tracked app is only hidden from the band (the
-/// daemon keeps tracking it), a console-only pin is unpinned for good.
-fn remove_request(tracked: &[TrackedApp], exe: &str) -> Request {
-    if is_tracked(tracked, exe) {
-        Request::HideFromConsole { exe: exe.to_string() }
-    } else {
-        Request::RemoveConsoleApp { exe: exe.to_string() }
-    }
-}
-
-/// Does the status's tracked list hold this exe, matched by base name like the band matches?
-fn is_tracked(tracked: &[TrackedApp], exe: &str) -> bool {
-    let base = basename_lower(exe);
-    tracked.iter().any(|a| basename_lower(&a.exe) == base)
-}
-
 impl eframe::App for App {
     /// The band is gone when the OS parks the window at (-32000, -32000): the ui stops
     /// running, so nothing would ever close it and the process would stay alive with a
@@ -2017,14 +1874,6 @@ fn paint_band_dim(painter: &egui::Painter, rect: egui::Rect) {
     painter.add(egui::Shape::mesh(m));
 }
 
-/// Move the selection by `step` with wrap-around (the endless scroll through the row).
-fn wrap(selected: usize, step: i32, len: usize) -> usize {
-    if len == 0 {
-        return 0;
-    }
-    (selected as i32 + step).rem_euclid(len as i32) as usize
-}
-
 /// Center-crop uv so cover art fills the tile without squashing.
 fn cover_uv(image: egui::Vec2, rect: egui::Rect) -> (egui::Pos2, egui::Pos2) {
     let img_aspect = image.x / image.y.max(1.0);
@@ -2181,44 +2030,10 @@ fn paint_focus_glow(painter: &egui::Painter, rect: egui::Rect, alpha: f32) {
     }
 }
 
-fn basename_lower(path: &str) -> String {
-    std::path::Path::new(path)
-        .file_name()
-        .map(|s| s.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_else(|| path.to_ascii_lowercase())
-}
-
-/// Trim long names for a tile, keeping the start readable.
-fn short_name(name: &str, max: usize) -> String {
-    let mut out: String = name.chars().take(max).collect();
-    if name.chars().count() > max {
-        out.push('…');
-    }
-    out
-}
-
-/// Trim a long message so it still fits the band.
-fn shorten(text: &str, max: usize) -> String {
-    if text.chars().count() > max {
-        let mut out: String = text.chars().take(max).collect();
-        out.push('…');
-        out
-    } else {
-        text.to_string()
-    }
-}
-
-/// The monogram fallback: the first character, upper-cased.
-fn first_char(name: &str) -> String {
-    name.chars()
-        .next()
-        .map(|c| c.to_uppercase().to_string())
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use armoury_core::config::TrackedApp;
     use ureq::tls::RootCerts;
 
     #[test]
