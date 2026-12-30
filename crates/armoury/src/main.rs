@@ -34,6 +34,7 @@ mod trust;
 mod ui;
 mod ui_gpui;
 mod ui_gpui_input;
+mod ui_gpui_packs;
 mod ui_gpui_settings;
 mod ui_model;
 mod update;

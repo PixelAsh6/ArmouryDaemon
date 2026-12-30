@@ -190,6 +190,74 @@ impl SettingsView {
         }
     }
 
+    /// Open the Packs window: immediately to the left of this window in the
+    /// chain, one at a time.
+    fn open_packs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let already_open = self
+            .shell
+            .packs
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .is_some();
+        if already_open {
+            return;
+        }
+        let dash = window.bounds();
+        let scale = system_scale();
+        let Some((left, top, right, bottom)) = work_area_physical_px() else {
+            return;
+        };
+        let work = eframe::egui::Rect {
+            min: eframe::egui::pos2(left as f32, top as f32),
+            max: eframe::egui::pos2(right as f32, bottom as f32),
+        };
+        let guess_w = INSTALL_PACKS_WIDTH * scale;
+        let guess_h = INSTALL_PACKS_HEIGHT * scale;
+        let pos = place_left_px_in(
+            work,
+            dash.left().to_f64() as f32,
+            dash.bottom().to_f64() as f32,
+            eframe::egui::vec2(guess_w, guess_h),
+        );
+        let bounds = gpui::Bounds {
+            origin: gpui::point(gpui::px(pos.x), gpui::px(pos.y)),
+            size: gpui::size(gpui::px(guess_w), gpui::px(guess_h)),
+        };
+        let shell = Arc::clone(&self.shell);
+        let opening = cx.open_window(
+            gpui::WindowOptions {
+                window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                titlebar: Some(gpui::TitlebarOptions {
+                    appears_transparent: true,
+                    title: Some("Packs".into()),
+                    ..Default::default()
+                }),
+                focus: true,
+                ..Default::default()
+            },
+            move |window, cx| {
+                cx.new(|cx| crate::ui_gpui_packs::PacksView::new(shell, window, cx))
+            },
+        );
+        let weak = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            let Ok(handle) = opening.await else {
+                return;
+            };
+            let Ok(entity) = handle.entity(cx) else {
+                return;
+            };
+            if let Some(settings) = weak.upgrade() {
+                settings.update(cx, |settings, _| {
+                    *settings.shell.packs.lock().unwrap() = Some(entity.downgrade());
+                });
+            }
+        })
+        .detach();
+    }
+
     /// The checkbox's commit: the toggle plus the minutes currently in the box.
     fn set_failsafe(&mut self, cx: &mut Context<Self>) {
         let text = self.failsafe_min.read(cx).content.to_string();
@@ -526,9 +594,19 @@ impl Render for SettingsView {
                                     .request(&Request::RemovePack { id: id.clone() });
                             }))
                     }))
-                    .child(button("open-packs-folder", "Open packs folder", cx, |_this, _w, _cx| {
-                        open_folder(&packs_dir());
-                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(button("open-packs", "Packs", cx, |this, window, cx| {
+                                this.open_packs(window, cx);
+                            }))
+                            .child(button("open-packs-folder", "Open packs folder", cx, |_this, _w, _cx| {
+                                open_folder(&packs_dir());
+                            })),
+                    )
                     // notes
                     .children(
                         notes

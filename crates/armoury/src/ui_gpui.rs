@@ -66,6 +66,9 @@ enum AppEvent {
     /// The daemon went away: the egui shell exits, and so does this one.
     PipeClosed,
     Picked(Picked),
+    /// A background job (catalog fetch, pack download) put its result in the
+    /// model: drain the follow-ups and redraw.
+    Wake,
 }
 
 /// Everything the dashboard renders from, shared with the worker threads the
@@ -77,10 +80,21 @@ pub(crate) struct Shell {
     apps: AppSlot,
     apps_worker: AppListWorker,
     /// Native file-dialog results come back through here.
-    pick_tx: Option<crossbeam_channel::Sender<Picked>>,
+    pub(crate) pick_tx: Option<crossbeam_channel::Sender<Picked>>,
+    /// Background jobs signal through here that their result is in the model.
+    pub(crate) wake_tx: Mutex<Option<crossbeam_channel::Sender<()>>>,
+    /// The packs window, weakly, so only one exists (the settings window owns it).
+    pub(crate) packs: Mutex<Option<gpui::WeakEntity<crate::ui_gpui_packs::PacksView>>>,
 }
 
 impl Shell {
+    /// Nudge the event loop: a background job put its result in the model.
+    pub(crate) fn wake(&self) {
+        if let Some(tx) = self.wake_tx.lock().unwrap().as_ref() {
+            let _ = tx.send(());
+        }
+    }
+
     pub(crate) fn request(&self, req: &Request) {
         let mut out = self.out.lock().unwrap();
         if let Err(e) = write_msg(&mut *out, req) {
@@ -103,6 +117,33 @@ struct Dashboard {
 impl Dashboard {
     fn request(&self, req: &Request) {
         self.shell.request(req);
+    }
+
+    /// A background catalog job finished: hand verified downloads to the
+    /// daemon and start the next queued download, one at a time.
+    fn drain_catalog_jobs(&mut self) {
+        let ready: Vec<PendingInstall> = {
+            let mut s = self.shell.shared.lock().unwrap();
+            std::mem::take(&mut s.pending_installs)
+        };
+        for ready in &ready {
+            log::info!(
+                "installing catalog {} {} from {}",
+                ready.entry.kind,
+                ready.entry.id,
+                ready.path.display()
+            );
+            self.request(&pending_install_request(ready));
+        }
+        let next = {
+            let mut s = self.shell.shared.lock().unwrap();
+            next_update_to_start(&mut s)
+        };
+        if let Some(entry) = next {
+            log::info!("catalog: update all, next is {}", entry.id);
+            let wake = self.shell.wake_tx.lock().unwrap().clone();
+            download_pack(&self.shell.shared, &entry, &catalogue_url(), wake);
+        }
     }
 
     /// Open the settings window: to the dashboard's left in the chain, sized
@@ -211,6 +252,7 @@ impl Dashboard {
                 log::info!("daemon went away — exiting");
                 std::process::exit(0);
             }
+            AppEvent::Wake => self.drain_catalog_jobs(),
             AppEvent::Picked(picked) => match picked {
                 Picked::TrackedApp(path) => {
                     let name = path
@@ -724,7 +766,7 @@ fn checkbox_glyph(on: bool) -> &'static str {
 }
 
 /// Run the native picker on a worker thread (the dialog runs its own modal loop).
-fn spawn_picker(tx: crossbeam_channel::Sender<Picked>, kind: PickerKind) {
+pub(crate) fn spawn_picker(tx: crossbeam_channel::Sender<Picked>, kind: PickerKind) {
     thread::spawn(move || match pick_dialog(&kind) {
         Some(path) => {
             let _ = tx.send(match kind {
@@ -739,7 +781,7 @@ fn spawn_picker(tx: crossbeam_channel::Sender<Picked>, kind: PickerKind) {
 /// Which native dialog to open. Named apart from the model's `Picker` (the
 /// artwork picker state), which the glob import puts in scope here.
 #[allow(dead_code, reason = "PackJson arrives with the packs window in gpui")]
-enum PickerKind {
+pub(crate) enum PickerKind {
     TrackedApp,
     PackJson,
 }
@@ -861,6 +903,8 @@ pub fn run() {
         apps,
         apps_worker,
         pick_tx: Some(pick_tx.clone()),
+        wake_tx: Mutex::new(None),
+        packs: Mutex::new(None),
     });
 
     // Reader thread and picker results cross into the foreground executor
@@ -877,10 +921,22 @@ pub fn run() {
         });
     }
     {
-        let forward = event_tx;
+        let forward = event_tx.clone();
         thread::spawn(move || {
             while let Ok(picked) = pick_rx.recv() {
                 if forward.unbounded_send(AppEvent::Picked(picked)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    {
+        let forward = event_tx;
+        let (wake_tx, wake_rx) = crossbeam_channel::unbounded::<()>();
+        *shell.wake_tx.lock().unwrap() = Some(wake_tx);
+        thread::spawn(move || {
+            for () in wake_rx.iter() {
+                if forward.unbounded_send(AppEvent::Wake).is_err() {
                     break;
                 }
             }

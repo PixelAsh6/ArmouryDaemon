@@ -378,6 +378,163 @@ pub(crate) fn catalog_temp_path(id: &str, suffix: &str) -> PathBuf {
     std::env::temp_dir().join(format!("{}{safe}{suffix}", catalog::TEMP_PREFIX))
 }
 
+/// The download itself, on a worker thread. `url` is the catalogue manifest to read.
+///
+/// The pack is marked as on its way before the thread starts, so the row that asked for it
+/// says so at once. When the download ends, the verified file waits for the daemon. A pack
+/// that does not match the manifest never gets that far: the error goes to the user and
+/// nothing is installed.
+pub(crate) fn download_pack(
+    shared: &Arc<Mutex<Shared>>,
+    entry: &CatalogPack,
+    url: &str,
+    // Signalled when the download's result is in the model, so an event-driven
+    // shell can redraw at once (the egui shell beats instead).
+    wake: Option<crossbeam_channel::Sender<()>>,
+) {
+    let shared = Arc::clone(shared);
+    let entry = entry.clone();
+    let url = url.to_string();
+    {
+        let mut s = shared.lock().unwrap();
+        s.catalog_installing.push(entry.id.clone());
+    }
+    // The download runs on its own thread: the thread that draws the window returns at
+    // once, so the window keeps drawing while the pack comes down.
+    thread::spawn(move || {
+        // A pack's temp file holds the pack.json the daemon's installer reads, a
+        // helper's holds the archive the daemon extracts itself: the suffix says which
+        // is which, and the daemon refuses to read one out of the other's shape.
+        let suffix = if entry.kind == "helper" {
+            catalog::TEMP_HELPER_SUFFIX
+        } else {
+            catalog::TEMP_PACK_SUFFIX
+        };
+        let dest = catalog_temp_path(&entry.id, suffix);
+        log::info!("catalog: downloading {}", entry.id);
+        let started = Instant::now();
+        let result = catalog::download_to(&url, &entry, &dest);
+        {
+            let mut s = shared.lock().unwrap();
+            match result {
+                Ok(()) => {
+                    log::info!(
+                        "catalog: downloaded {} in {} ms",
+                        entry.id,
+                        started.elapsed().as_millis()
+                    );
+                    if entry.kind == "helper" {
+                        s.pending_installs.push(PendingInstall {
+                            path: dest,
+                            entry: entry.clone(),
+                            deny: Vec::new(),
+                        });
+                    } else {
+                        // Feature 8: a pack is shown before it is installed - what it does,
+                        // and what it asks for. The row stops saying "installing…": the
+                        // consent block is what is happening now.
+                        s.catalog_installing.retain(|id| id != &entry.id);
+                        match consent_for(dest) {
+                            Ok(consent) if s.consent.is_none() => s.consent = Some(consent),
+                            Ok(consent) => {
+                                // One sheet at a time: the pack that is already waiting keeps
+                                // its place, and this one goes back in the queue.
+                                log::info!(
+                                    "catalog: {} waits - a consent sheet is already up",
+                                    entry.id
+                                );
+                                let _ = std::fs::remove_file(&consent.path);
+                                s.update_queue.push_back(entry.clone());
+                            }
+                            Err(e) => s.last_pack_op = Some((false, e)),
+                        }
+                    }
+                }
+                Err(e) => {
+                    // The pack never lands: the row must not keep saying "installing…".
+                    s.catalog_installing.retain(|id| id != &entry.id);
+                    s.last_pack_op = Some((false, e));
+                }
+            }
+        }
+        // The result is here now: an event-driven shell redraws at once, not at
+        // its next tick. The egui shell beats while the window is open, so it
+        // passes `None`.
+        drop(wake);
+    });
+}
+
+/// The pipe request a verified download waits for: a helper names its manifest
+/// entry (the daemon re-verifies the bytes), a pack names the file to install.
+pub(crate) fn pending_install_request(ready: &PendingInstall) -> Request {
+    if ready.entry.kind == "helper" {
+        Request::InstallHelper {
+            id: ready.entry.id.clone(),
+            name: ready.entry.name.clone(),
+            version: ready.entry.version.clone(),
+            entry: ready.entry.entry.clone().unwrap_or_default(),
+            file: ready.path.display().to_string(),
+            sha256: ready.entry.sha256.clone(),
+            size: ready.entry.size,
+        }
+    } else {
+        Request::InstallPack {
+            source: ready.path.display().to_string(),
+            deny: ready.deny.clone(),
+        }
+    }
+}
+
+/// "Update all": queue every outdated, supported, not-applied, not-in-flight pack.
+/// Returns the one-line result the window shows, or `None` when nothing was
+/// outdated (the queue stays empty, the button should not have been there).
+pub(crate) fn queue_outdated(shared: &Arc<Mutex<Shared>>) -> Option<String> {
+    let mut s = shared.lock().unwrap();
+    let entries = match &s.catalog {
+        Some(Ok(entries)) => entries.clone(),
+        _ => return None,
+    };
+    let packs = s
+        .status
+        .as_ref()
+        .map(|st| st.packs.clone())
+        .unwrap_or_default();
+    let mut skipped = 0;
+    let mut queued = 0;
+    for entry in &entries {
+        if entry.engine_gate() != EngineGate::Supported {
+            continue;
+        }
+        let Some(installed) = packs.iter().find(|p| p.id == entry.id) else {
+            continue;
+        };
+        if !catalog::is_newer(&entry.version, &installed.version) {
+            continue;
+        }
+        if installed.applied {
+            // Its captured values belong to the version on disk: swap the files now and
+            // the revert would restore a state the new version never wrote.
+            skipped += 1;
+            continue;
+        }
+        if s.catalog_installing.contains(&entry.id)
+            || s.update_queue.iter().any(|q| q.id == entry.id)
+        {
+            continue;
+        }
+        s.update_queue.push_back(entry.clone());
+        queued += 1;
+    }
+    if skipped == 0 && queued == 0 {
+        return None;
+    }
+    Some(match (queued, skipped) {
+        (0, n) => format!("{n} pack(s) are applied - they update once they revert"),
+        (q, 0) => format!("{q} pack(s) queued; they download one at a time"),
+        (q, n) => format!("{q} queued, {n} waiting for their revert"),
+    })
+}
+
 /// The catalogue to read: the one the config names, else the official one.
 pub(crate) fn catalogue_url() -> String {
     let configured = armoury_core::config::load_or_create()

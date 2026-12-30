@@ -3416,7 +3416,7 @@ fn catalog_row(
                         .on_hover_text(hover)
                         .clicked()
                     {
-                        start_catalog_install(shared, entry, ui.ctx());
+                        crate::ui_model::download_pack(shared, &entry, &catalogue_url(), None);
                     }
                 }
                 PackButton::Update => {
@@ -3426,7 +3426,7 @@ fn catalog_row(
                         entry.version
                     );
                     if ui.small_button("Update").on_hover_text(hover).clicked() {
-                        start_catalog_install(shared, entry, ui.ctx());
+                        crate::ui_model::download_pack(shared, &entry, &catalogue_url(), None);
                     }
                 }
                 PackButton::Installed(version) => {
@@ -3580,14 +3580,14 @@ enum Picker {
 /// before it. Sequential on purpose: the temp folder holds one verified file per id, and the
 /// user asked for the packs one by one, not all at once. The decision lives in the model
 /// (`next_update_to_start`); this is the egui plumbing around it.
-fn drain_update_queue(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context) {
+fn drain_update_queue(shared: &Arc<Mutex<Shared>>, _ctx: &egui::Context) {
     let next = {
         let mut s = shared.lock().unwrap();
         next_update_to_start(&mut s)
     };
     if let Some(entry) = next {
         log::info!("catalog: update all, next is {}", entry.id);
-        start_catalog_install(shared, &entry, ctx);
+        download_pack(shared, &entry, &catalogue_url(), None);
     }
 }
 
@@ -3598,98 +3598,6 @@ fn drain_update_queue(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context) {
 /// The download must not run on the thread that draws the window: this returns at once and
 /// the row says the pack is on its way, so the window keeps drawing while the pack comes
 /// down. `ctx` is the window's context, so the result can be shown at once and not at the
-/// window's next tick.
-fn start_catalog_install(shared: &Arc<Mutex<Shared>>, entry: &CatalogPack, ctx: &egui::Context) {
-    // The catalogue is named before the download starts, so the worker has nothing to do
-    // but wait for the network.
-    let url = catalogue_url();
-    download_pack_in_background(shared, entry, &url, ctx);
-}
-
-/// The download itself, on a worker thread. `url` is the catalogue manifest to read.
-///
-/// The pack is marked as on its way before the thread starts, so the row that asked for it
-/// says so at once. When the download ends, the verified file waits for the daemon. A pack
-/// that does not match the manifest never gets that far: the error goes to the user and
-/// nothing is installed.
-fn download_pack_in_background(
-    shared: &Arc<Mutex<Shared>>,
-    entry: &CatalogPack,
-    url: &str,
-    ctx: &egui::Context,
-) {
-    let shared = Arc::clone(shared);
-    let entry = entry.clone();
-    let url = url.to_string();
-    let ctx = ctx.clone();
-    {
-        let mut s = shared.lock().unwrap();
-        s.catalog_installing.push(entry.id.clone());
-    }
-    // The download runs on its own thread: the thread that draws the window returns at
-    // once, so the window keeps drawing while the pack comes down.
-    thread::spawn(move || {
-        // A pack's temp file holds the pack.json the daemon's installer reads, a
-        // helper's holds the archive the daemon extracts itself: the suffix says which
-        // is which, and the daemon refuses to read one out of the other's shape.
-        let suffix = if entry.kind == "helper" {
-            catalog::TEMP_HELPER_SUFFIX
-        } else {
-            catalog::TEMP_PACK_SUFFIX
-        };
-        let dest = catalog_temp_path(&entry.id, suffix);
-        log::info!("catalog: downloading {}", entry.id);
-        let started = Instant::now();
-        let result = catalog::download_to(&url, &entry, &dest);
-        {
-            let mut s = shared.lock().unwrap();
-            match result {
-                Ok(()) => {
-                    log::info!(
-                        "catalog: downloaded {} in {} ms",
-                        entry.id,
-                        started.elapsed().as_millis()
-                    );
-                    if entry.kind == "helper" {
-                        s.pending_installs.push(PendingInstall {
-                            path: dest,
-                            entry: entry.clone(),
-                            deny: Vec::new(),
-                        });
-                    } else {
-                        // Feature 8: a pack is shown before it is installed - what it does,
-                        // and what it asks for. The row stops saying "installing…": the
-                        // consent block is what is happening now.
-                        s.catalog_installing.retain(|id| id != &entry.id);
-                        match consent_for(dest) {
-                            Ok(consent) if s.consent.is_none() => s.consent = Some(consent),
-                            Ok(consent) => {
-                                // One sheet at a time: the pack that is already waiting keeps
-                                // its place, and this one goes back in the queue.
-                                log::info!(
-                                    "catalog: {} waits - a consent sheet is already up",
-                                    entry.id
-                                );
-                                let _ = std::fs::remove_file(&consent.path);
-                                s.update_queue.push_back(entry.clone());
-                            }
-                            Err(e) => s.last_pack_op = Some((false, e)),
-                        }
-                    }
-                }
-                Err(e) => {
-                    // The pack never lands: the row must not keep saying "installing…".
-                    s.catalog_installing.retain(|id| id != &entry.id);
-                    s.last_pack_op = Some((false, e));
-                }
-            }
-        }
-        // The result is here now: the window that shows it has to redraw at once, not at
-        // its next tick.
-        request_catalog_repaint(&ctx, &shared);
-    });
-}
-
 /// Run the native picker on a worker thread: the dialog runs its own modal loop, and
 /// keeping it off the egui event thread avoids re-entrancy surprises.
 fn spawn_picker(tx: crossbeam_channel::Sender<Picked>, kind: Picker) {
@@ -6047,8 +5955,7 @@ mod tests {
     /// Ask for one pack and wait until the download has ended.
     fn download_from(repo: &TestRepo, entry: &CatalogPack) -> Arc<Mutex<Shared>> {
         let shared: Arc<Mutex<Shared>> = Arc::new(Mutex::new(Shared::default()));
-        let ctx = egui::Context::default();
-        download_pack_in_background(&shared, entry, &repo.url, &ctx);
+        download_pack(&shared, entry, &repo.url, None);
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
             let done = {
@@ -6091,9 +5998,8 @@ mod tests {
         let entry = entry_for(&body, &id);
 
         let shared: Arc<Mutex<Shared>> = Arc::new(Mutex::new(Shared::default()));
-        let ctx = egui::Context::default();
         let started = Instant::now();
-        download_pack_in_background(&shared, &entry, &repo.url, &ctx);
+        download_pack(&shared, &entry, &repo.url, None);
         let waited = started.elapsed();
         assert!(
             waited < Duration::from_millis(300),
@@ -6132,7 +6038,7 @@ mod tests {
 
         let shared: Arc<Mutex<Shared>> = Arc::new(Mutex::new(Shared::default()));
         let ctx = egui::Context::default();
-        download_pack_in_background(&shared, &entry, &repo.url, &ctx);
+        download_pack(&shared, &entry, &repo.url, None);
         let landed = wait_for_files(&shared, 1);
         assert!(
             landed[0]
@@ -6219,8 +6125,8 @@ mod tests {
 
         let shared: Arc<Mutex<Shared>> = Arc::new(Mutex::new(Shared::default()));
         let ctx = egui::Context::default();
-        download_pack_in_background(&shared, &first, &repo.url, &ctx);
-        download_pack_in_background(&shared, &second, &repo.url, &ctx);
+        download_pack(&shared, &first, &repo.url, None);
+        download_pack(&shared, &second, &repo.url, None);
         assert_eq!(
             shared.lock().unwrap().catalog_installing,
             vec![first.id.clone(), second.id.clone()],
