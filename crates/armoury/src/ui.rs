@@ -4,12 +4,12 @@
 //! A second launch of the same exe carries the daemon's pipe traffic.
 
 use crate::catalog::{self, CatalogPack, EngineGate};
+pub(crate) use crate::ui_model::CONSOLE_FEATURE;
+use crate::ui_model::*;
 use crate::{daemon, fonts, helpers};
-use armoury_core::config::{
-    CONSOLE_OPEN_ALWAYS, CONSOLE_OPEN_NEVER, CONSOLE_OPEN_PAD, TrackedApp,
-};
+use armoury_core::config::TrackedApp;
 use armoury_core::protocol::{read_msg, write_msg, Request, Response};
-use armoury_core::status::{PackStatus, RunState, StatusSnapshot};
+use armoury_core::status::PackStatus;
 use crossbeam_channel::Receiver;
 use eframe::egui::{self, Color32, FontFamily, FontId, Rect, RichText, Stroke, TextStyle};
 use interprocess::local_socket::{prelude::*, ConnectOptions, GenericNamespaced};
@@ -22,103 +22,6 @@ use std::time::{Duration, Instant};
 
 const SETTINGS_VIEWPORT: &str = "armoury-settings";
 const INSTALL_PACKS_VIEWPORT: &str = "armoury-install-packs";
-const MIN_WINDOW_WIDTH: f32 = 380.0;
-/// The narrowest a pack, the settings or a panel window may be. It is a floor, not a target:
-/// a window grows to fit its content (2026-10-29: the pack windows all sat at the old
-/// 330 floor, so every one of them was wider than its content).
-const MIN_SETTINGS_WIDTH: f32 = 200.0;
-/// The width a module's footer is measured at. The footer wraps to the window, so a long
-/// description costs lines instead of making the window wide: the console's cover-art line
-/// alone used to stretch its window to 679 pt.
-const PACK_FOOTER_WIDTH: f32 = 200.0;
-/// The install-packs window: wide enough for a wrapped description, tall enough for a
-/// handful of packs. The list scrolls when the catalog is longer.
-const INSTALL_PACKS_WIDTH: f32 = 430.0;
-const INSTALL_PACKS_HEIGHT: f32 = 470.0;
-/// The shortest the Packs window may become when its catalogue is empty: the title bar,
-/// the buttons and the foot of the window, with nothing in between.
-const INSTALL_PACKS_MIN_HEIGHT: f32 = 260.0;
-/// The height of the foot of the install-packs window: the rule and the "Local pack"
-/// button. The list above it leaves this much room, so the button is inside the
-/// window whatever the catalog holds.
-const INSTALL_PACKS_FOOTER_HEIGHT: f32 = 62.0;
-/// Inner padding of every window (text must never hug the border). Five, so a control sits
-/// 5 pt from the edge on every side (2026-10-29: 10 left too much empty frame in the
-/// narrow pack windows).
-const PAD: i8 = 5;
-const PAD_F: f32 = PAD as f32;
-/// Distance from the work area's right and bottom edges when a window opens above the tray.
-/// Zero: the window sits flush in the corner, right on top of the system tray. The chain's
-/// windows are clamped with the same margin, so the whole chain stands on the dashboard's
-/// bottom edge.
-const UI_MARGIN: f32 = 0.0;
-/// The gap between the windows of the chain, in physical pixels: always 5, whatever the
-/// display's scale is. The chain's placement is done in physical pixels, so the gap is
-/// exactly this and never four or six.
-const CHAIN_GAP_PX: f32 = 5.0;
-/// The chain's margin from the work area's edges, in physical pixels.
-const UI_MARGIN_PX: f32 = 0.0;
-/// The Packs section's empty state: nothing is installed yet, and the catalogue is one
-/// click away.
-///
-/// Two short lines, not one long one: the dashboard is as narrow as its content, and a
-/// line that does not fit is a line that is cut off.
-///
-/// The folder that was looked in is not named here: the path is long and belongs to the
-/// machine, and a path that says nothing is worse than no path at all. The settings
-/// window has an "Open packs folder" button for the ones who want to see it.
-const NO_PACKS_HINT: &str = "No packs installed yet.\nFind them in Settings → Packs.";
-
-/// The console launcher arrives as a helper pack (C2), so this row is its policy, not a
-/// daemon feature: one dropdown saying when the pack opens itself, in both packs lists.
-pub(crate) const CONSOLE_FEATURE: &str = "Console bar";
-/// What the SteamGridDB field shows instead of the key: a row of dots.
-const SGDB_MASK: &str = "••••••••••••";
-/// Auto-open modes in dropdown order: (value stored in config.json, label).
-const CONSOLE_OPEN_MODES: [(&str, &str); 3] = [
-    (CONSOLE_OPEN_ALWAYS, "Always open"),
-    (CONSOLE_OPEN_PAD, "On pad connect"),
-    (CONSOLE_OPEN_NEVER, "Never"),
-];
-
-fn console_open_label(mode: &str) -> &'static str {
-    CONSOLE_OPEN_MODES
-        .iter()
-        .find(|(value, _)| *value == mode)
-        .map(|(_, label)| *label)
-        .unwrap_or("On pad connect")
-}
-
-/// The name a pack row shows: the pack's own name, or its id when it has none.
-fn pack_row_name<'a>(name: &'a str, id: &'a str) -> &'a str {
-    if name.is_empty() { id } else { name }
-}
-
-/// What a pack row is sorted by: the name on the row in lower case, and the id when two
-/// names are the same, so the order never wobbles.
-///
-/// This is the order the rows are *shown* in. The order the daemon applies the packs in
-/// is the pack's own `order` field and is a different thing: nothing here touches it.
-fn pack_row_order<'a>(name: &'a str, id: &'a str) -> (String, &'a str) {
-    (pack_row_name(name, id).to_lowercase(), id)
-}
-
-/// The installed packs in the order the dashboard and the settings window show them.
-/// The list is a copy, so the daemon's order - the one it applies the packs in - stays
-/// as it is.
-fn sorted_packs(packs: &[PackStatus]) -> Vec<&PackStatus> {
-    let mut rows: Vec<&PackStatus> = packs.iter().collect();
-    rows.sort_by(|a, b| pack_row_order(&a.name, &a.id).cmp(&pack_row_order(&b.name, &b.id)));
-    rows
-}
-
-/// The catalogue entries in the order the install-packs window shows them.
-fn sorted_catalog(entries: &[CatalogPack]) -> Vec<&CatalogPack> {
-    let mut rows: Vec<&CatalogPack> = entries.iter().collect();
-    rows.sort_by(|a, b| pack_row_order(&a.name, &a.id).cmp(&pack_row_order(&b.name, &b.id)));
-    rows
-}
-
 /// True when the window already has the size we asked for.
 ///
 /// The comparison is in physical pixels, because that is the only place the two sizes can
@@ -134,186 +37,7 @@ fn size_settled(cur: egui::Vec2, desired: egui::Vec2, ppp: f32) -> bool {
     (have - want).length() <= 1.0
 }
 
-enum UiEvent {
-    /// Boxed: a response carries a whole status snapshot, which dwarfs the other variant.
-    Response(Box<Response>),
-    Eof,
-}
 
-/// What a native file dialog came back with.
-#[derive(Debug, Clone)]
-enum Picked {
-    /// An executable chosen to be a tracked app.
-    TrackedApp(PathBuf),
-    /// A `pack.json` chosen for installation.
-    PackJson(PathBuf),
-}
-
-/// One verified catalogue download waiting for the daemon: where the file sits and the
-/// signed manifest entry it was verified against. A helper's request has to name the
-/// entry's own fields (version, the entry path, the SHA-256), so the pair travels as
-/// one through `Shared`.
-#[derive(Clone)]
-struct PendingInstall {
-    path: PathBuf,
-    entry: CatalogPack,
-    /// The capabilities the user unticked in the preview (feature 8).
-    deny: Vec<String>,
-}
-
-/// Feature 8: a pack that has been fetched (or picked from disk) and waits for the user to
-/// agree to what it does. Nothing is installed until this is accepted.
-struct Consent {
-    entry: CatalogPack,
-    path: PathBuf,
-    /// What the pack will do, in plain words, one line per effect.
-    summary: Vec<String>,
-    /// (capability, what it lets the pack do, granted). Unticking one cuts it from the
-    /// pack's grant set; the rest of the pack still runs.
-    capabilities: Vec<(String, String, bool)>,
-}
-
-/// Read a pack file and build its consent sheet. A file that does not parse is refused here,
-/// before anything is installed.
-fn consent_for(path: PathBuf) -> Result<Consent, String> {
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let pack = armoury_core::pack::Pack::parse(&text)?;
-    let capabilities = armoury_core::pack::ALL_CAPABILITIES
-        .iter()
-        .filter(|capability| pack.capabilities.grants(**capability))
-        .map(|capability| {
-            (
-                capability.name().to_string(),
-                capability.effect().to_string(),
-                true,
-            )
-        })
-        .collect();
-    Ok(Consent {
-        entry: CatalogPack {
-            id: pack.id.clone(),
-            name: pack.name.clone(),
-            version: pack.version.clone(),
-            description: String::new(),
-            kind: "pack".to_string(),
-            file: String::new(),
-            sha256: String::new(),
-            size: None,
-            min_engine: None,
-            entry: None,
-        },
-        path,
-        summary: crate::packs::describe(&pack),
-        capabilities,
-    })
-}
-
-/// Feature 6: the settings window's hotkey editor. It keeps the typed text, which field is
-/// recording a combination, and the two conflict lines, so a repaint never loses an edit.
-#[derive(Default)]
-struct HotkeyEditor {
-    idle: String,
-    killswitch: String,
-    /// `Some(true)` = recording the idle combination, `Some(false)` = the killswitch.
-    recording: Option<bool>,
-    /// Why each combination is a bad idea, as `hotkey::conflict` saw it.
-    conflicts: (Option<String>, Option<String>),
-    /// Something that went wrong with the last edit (an unreadable key, a refused pair).
-    message: Option<String>,
-}
-
-#[derive(Default)]
-struct Shared {
-    status: Option<StatusSnapshot>,
-    connected: bool,
-    daemon_version: String,
-    /// Outer rect (logical points) of the core window, for stacking the child windows.
-    core_rect: Option<Rect>,
-    settings_open: bool,
-    /// 0 = settling, 1 = positioned (waiting for confirmation), 2 = shown
-    settings_stage: u8,
-    /// Safety valve: reveal anyway if placement cannot be confirmed in time.
-    settings_deadline: Option<Instant>,
-    settings_target: Option<egui::Pos2>,
-    /// The size we last asked each child window to take, so content that appears later
-    /// (a new pack row, a longer message) can never be clipped.
-    settings_size: Option<egui::Vec2>,
-    /// The settings window's viewport, so another window can ask for its repaints.
-    settings_viewport: Option<egui::ViewportId>,
-    /// The install-packs window (the catalog list) and its placement state: the same
-    /// stage machine the settings window uses.
-    install_packs_open: bool,
-    install_packs_stage: u8,
-    install_packs_deadline: Option<Instant>,
-    /// When the window was asked for, so the log can say how long it took to appear.
-    install_packs_requested_at: Option<Instant>,
-    /// The root has come back for the install-packs window it created. eframe only paints
-    /// a window it has been asked for, and the first request went out before the window
-    /// existed.
-    install_packs_asked: bool,
-    install_packs_target: Option<egui::Pos2>,
-    install_packs_size: Option<egui::Vec2>,
-    pack_sizes: HashMap<String, egui::Vec2>,
-    /// When each pack window was asked for, so a viewport that never reports its size
-    /// still gets placed and shown instead of hanging invisibly.
-    pack_first_seen: HashMap<String, Instant>,
-    /// The settings window's number boxes, kept as text so they can be emptied while typing.
-    cooldown_text: String,
-    failsafe_text: String,
-    /// The settings window's SteamGridDB key field (kept so an in-progress edit survives repaints).
-    sgdb_text: String,
-    /// Requests raised from child viewports, drained by the root App.
-    outbox: Option<crossbeam_channel::Sender<Request>>,
-    /// File dialogs started from a child viewport report back through this.
-    pick_tx: Option<crossbeam_channel::Sender<Picked>>,
-    /// Result of the last pack install/remove, shown in the settings window.
-    last_pack_op: Option<(bool, String)>,
-    /// The installed helpers' versions, per id, read from their module.json records on a
-    /// worker thread after every catalogue check and every pack op. The helper row shows
-    /// "v1.0 installed" from this, not from the daemon's pack status - helpers are no
-    /// packs and never appear in it.
-    helper_versions: HashMap<String, String>,
-    /// A helper-version re-read is waiting for the app's next tick.
-    module_versions_requested: bool,
-    /// Result of the last console-app add/remove, shown in the settings window.
-    last_console_op: Option<(bool, String)>,
-    /// Catalog (Phase 8) state for the settings window: the last check's result, whether a
-    /// check is in flight, the pack ids on their way, and the verified temp files waiting
-    /// for the daemon's install request.
-    catalog: Option<Result<Vec<CatalogPack>, String>>,
-    catalog_check_requested: bool,
-    catalog_checking: bool,
-    /// The packs that are on their way, in the order they were asked for. The row of a pack
-    /// in here says "installing…" and offers no button. There is more than one: a second
-    /// pack may be asked for while the first one is still coming down.
-    catalog_installing: Vec<String>,
-    /// Verified catalogue downloads waiting for the daemon's install request, each with
-    /// the manifest entry it was verified against.
-    pending_installs: Vec<PendingInstall>,
-    /// "Update all" hands the outdated packs over here, and the root starts the next one
-    /// when the daemon has answered for the one before it: one download at a time.
-    update_queue: std::collections::VecDeque<CatalogPack>,
-    /// Feature 6: the settings window's hotkey editor.
-    hotkeys: HotkeyEditor,
-    /// The pack window that is recording a key chord, as (pack id, setting key). One at a
-    /// time: the keyboard belongs to whoever asked for it last.
-    pack_recording: Option<(String, String)>,
-    /// Feature 8: the pack waiting for consent. Nothing installs while one is here.
-    consent: Option<Consent>,
-    /// Feature 10: where the last diagnostics bundle was written (or why it was not).
-    diagnostics: Option<String>,
-    /// Per-pack windows: ids in open order.
-    open_packs: Vec<String>,
-    /// Per-pack window placement state: (stage 0 settle / 1 positioned / 2 shown, target).
-    pack_windows: HashMap<String, (u8, Option<egui::Pos2>)>,
-    /// The child windows in chain order, right to left: the settings window and the pack
-    /// windows, in the order they joined the chain.
-    chain: Vec<ChainItem>,
-    /// Where each chain window is expected and how far it got there: the same state machine
-    /// the dashboard uses, so a window we moved ourselves is not read as dragged.
-    chain_place: HashMap<ChainItem, Placement>,
-}
 
 pub fn run() {
     if let Err(e) = armoury_core::logging::init("ui") {
@@ -491,61 +215,6 @@ fn raise_dashboard() {
     }
 }
 
-/// The status line: the state the daemon reports, in the user's words.
-///
-/// The cooldown names the app the window belongs to, so the user can see which app is
-/// running while the packs are still where they were.
-fn status_line(st: Option<&StatusSnapshot>) -> (String, Color32) {
-    match st {
-        Some(st) => match st.state {
-            RunState::Idle => ("Idle".to_string(), Color32::from_rgb(52, 211, 153)),
-            RunState::Triggered => (
-                match &st.trigger_source {
-                    Some(src) => format!("Triggered — {src}"),
-                    None => "Triggered".to_string(),
-                },
-                Color32::from_rgb(251, 191, 36),
-            ),
-            RunState::Cooldown => (
-                {
-                    // The cooldown is the settling window after a change, not a pending
-                    // revert: the number is what is left to settle. The app's name used to
-                    // trail it; the tracked list already shows which app is running (green
-                    // dot), and naming it here made the line (and the window) wider.
-                    match st.cooldown_remaining_ms {
-                        Some(ms) => format!("Cooling down — {}s", ms / 1000),
-                        None => "Cooling down".to_string(),
-                    }
-                },
-                Color32::from_rgb(96, 165, 250),
-            ),
-        },
-        None => ("Waiting for daemon…".to_string(), Color32::GRAY),
-    }
-}
-
-/// The value of the cooldown row: what is left to settle, and the change that is waiting
-/// behind the window, if there is one.
-///
-/// The daemon says which change waits (`"apply"` or `"revert"`), so the row can say that
-/// something is queued: the packs are not where the app wants them yet.
-fn cooldown_row(st: Option<&StatusSnapshot>) -> String {
-    let st = match st {
-        Some(st) => st,
-        None => return "—".to_string(),
-    };
-    let mut text = match st.cooldown_remaining_ms {
-        Some(ms) => format!("{}s left", ms / 1000),
-        None => format!("{}s", st.cooldown_seconds),
-    };
-    match st.cooldown_action.as_deref() {
-        Some("apply") => text.push_str(" · waiting to apply"),
-        Some("revert") => text.push_str(" · waiting to revert"),
-        Some(_) => text.push_str(" · change waiting"),
-        None => {}
-    }
-    text
-}
 
 struct App {
     rx: Receiver<UiEvent>,
@@ -1048,7 +717,7 @@ impl eframe::App for App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if icon_button(ui, 22.0, draw_close).clicked() {
                         // Core X: close every window and unload the GUI.
-                        close_settings(&mut self.shared.lock().unwrap());
+                        self.shared.lock().unwrap().close_settings();
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                     ui.add_space(6.0);
@@ -1064,7 +733,7 @@ impl eframe::App for App {
                     if icon_button(ui, 22.0, draw_gear).clicked() {
                         let mut s = self.shared.lock().unwrap();
                         if settings_open {
-                            close_settings(&mut s);
+                            s.close_settings();
                         } else {
                             s.settings_open = true;
                         }
@@ -1585,34 +1254,6 @@ fn place_left_px(
     egui::pos2(pos_px.x / ppp, pos_px.y / ppp)
 }
 
-/// The chain: the new window goes immediately to the left of `anchor_left_px`, bottom-aligned
-/// to the dashboard, and is clamped to the work area so it never lands off-screen. Everything
-/// is in physical pixels: the gap is exactly `CHAIN_GAP_PX` and the bottom edges coincide.
-fn place_left_px_in(
-    work: Rect,
-    anchor_left_px: f32,
-    core_bottom_px: f32,
-    size_px: egui::Vec2,
-) -> egui::Pos2 {
-    let x = (anchor_left_px - CHAIN_GAP_PX - size_px.x).max(work.left() + UI_MARGIN_PX);
-    // The bottom edge comes from the dashboard, so the whole chain stands on one line. The
-    // clamp only kicks in when the window does not fit the work area.
-    let y = (core_bottom_px - size_px.y)
-        .max(work.top() + UI_MARGIN_PX)
-        .min(work.bottom() - size_px.y - UI_MARGIN_PX);
-    egui::pos2(x, y)
-}
-
-/// Clamp a window's top-left corner into the work area, in physical pixels.
-fn clamp_to_work_area_px(pos: egui::Pos2, work: Rect, size: egui::Vec2) -> egui::Pos2 {
-    let max_x = (work.right() - size.x).max(work.left());
-    let max_y = (work.bottom() - size.y).max(work.top());
-    egui::pos2(
-        pos.x.clamp(work.left(), max_x),
-        pos.y.clamp(work.top(), max_y),
-    )
-}
-
 /// Put a window's **outer** bottom edge on the dashboard's.
 ///
 /// Placement is computed from the inner size the viewport was asked for; Windows adds a
@@ -1655,26 +1296,6 @@ fn clamp_into_work_area(
     }
     let clamped = clamp_to_work_area_px(pos_px, work, size_px);
     Some(egui::pos2(clamped.x / ppp, clamped.y / ppp))
-}
-
-/// Is this the rect of a window that is really on screen?
-///
-/// Our own windows are found by **title**, and a title can belong to a window that is
-/// minimized (Windows parks it at about -32000), hidden, or left over from another instance of
-/// the daemon. None of those is where the user sees anything, so no placement may be computed
-/// from one: the anchor would be off the desktop, and `place_left_px_in` clamps such a result
-/// to the work area's top-left corner — the "every window jumped to the corner" reports of
-/// 2026-10-27 (both screenshots). A rect that fails this test is read as "not on screen", the
-/// same as a window that does not exist yet.
-fn on_screen_rect(rect: Rect) -> bool {
-    /// Anything parked this far out is minimized or hidden, not a second monitor: Windows
-    /// parks a minimized window at -32000, and a real layout on a monitor to the left stops
-    /// long before.
-    const PARKED: f32 = -10_000.0;
-    rect.width() >= 150.0
-        && rect.height() >= 50.0
-        && rect.min.x > PARKED
-        && rect.min.y > PARKED
 }
 
 /// Actual rect (physical pixels) of one of our own windows, straight from the OS.
@@ -1732,20 +1353,9 @@ fn leftmost_pack_edge_px(s: &Shared, skip: Option<&str>) -> Option<f32> {
     left
 }
 
-/// The chain: the dashboard sits in the bottom-right corner and every other window is placed to
-/// its left. The anchor is the left edge of the leftmost window already on screen, so a new
-/// window always lands immediately to the left of its neighbour. Physical pixels.
-fn chain_anchor(core_left_px: f32, others: &[f32]) -> f32 {
-    others.iter().fold(core_left_px, |a, l| a.min(*l))
-}
-
-/// One window in the chain: the settings window, the install-packs window or a pack's own
-/// window.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-enum ChainItem {
-    Settings,
-    InstallPacks,
-    Pack(String),
+/// The viewport a pack window lives in.
+fn pack_viewport_id(id: &str) -> egui::ViewportId {
+    egui::ViewportId::from_hash_of(format!("armoury-pack-{id}"))
 }
 
 /// The viewport a chain window lives in.
@@ -1755,53 +1365,6 @@ fn chain_viewport(item: &ChainItem) -> egui::ViewportId {
         ChainItem::InstallPacks => install_packs_viewport_id(),
         ChainItem::Pack(id) => pack_viewport_id(id),
     }
-}
-
-/// The viewport a pack window lives in.
-fn pack_viewport_id(id: &str) -> egui::ViewportId {
-    egui::ViewportId::from_hash_of(format!("armoury-pack-{id}"))
-}
-
-/// One window in the chain, as the re-anchor sees it.
-#[derive(Clone)]
-struct ChainWindow {
-    item: ChainItem,
-    /// The window's size, in physical pixels.
-    size_px: egui::Vec2,
-    /// Where the window is now, in physical pixels.
-    current_px: egui::Pos2,
-    /// The user dragged the window: it keeps its place.
-    dragged: bool,
-}
-
-/// The chain rule: every window goes immediately left of the one to its right, bottom-aligned
-/// to the dashboard and clamped to the work area. A window the user dragged keeps its place
-/// and still anchors the window to its left. The order of `windows` (right to left) is kept.
-/// Everything is in physical pixels, so the gap is exactly `CHAIN_GAP_PX` and every bottom
-/// edge is exactly the dashboard's.
-fn reanchor_chain(
-    work: Rect,
-    core_left_px: f32,
-    core_bottom_px: f32,
-    windows: &[ChainWindow],
-) -> Vec<(ChainItem, egui::Pos2)> {
-    let mut out = Vec::with_capacity(windows.len());
-    let mut edges: Vec<f32> = Vec::with_capacity(windows.len());
-    for w in windows {
-        let pos = if w.dragged {
-            w.current_px
-        } else {
-            place_left_px_in(
-                work,
-                chain_anchor(core_left_px, &edges),
-                core_bottom_px,
-                w.size_px,
-            )
-        };
-        edges.push(pos.x);
-        out.push((w.item.clone(), pos));
-    }
-    out
 }
 
 /// The dashboard's rect changed: re-anchor the chain. Every window that still sits in its slot
@@ -1889,26 +1452,6 @@ fn reanchor(ctx: &egui::Context, s: &mut Shared, core: Rect) {
     }
 }
 
-/// The settings window closed: it leaves the chain.
-fn close_settings(s: &mut Shared) {
-    s.settings_open = false;
-    s.chain.retain(|c| *c != ChainItem::Settings);
-    s.chain_place.remove(&ChainItem::Settings);
-    // Feature 6: a window that closes mid-record must not leave the hook suspended — the
-    // hotkeys would stop working and nothing would say why.
-    s.hotkeys.recording = None;
-    crate::hotkey::suspend(false);
-}
-
-/// The install-packs window closed: it leaves the chain.
-fn close_install_packs(s: &mut Shared) {
-    s.install_packs_open = false;
-    s.install_packs_requested_at = None;
-    s.install_packs_asked = false;
-    s.chain.retain(|c| *c != ChainItem::InstallPacks);
-    s.chain_place.remove(&ChainItem::InstallPacks);
-}
-
 /// Left edge of the leftmost window already on screen among the settings window, the
 /// install-packs window and the pack windows that have been placed (stage >= 2), in physical
 /// pixels. A new pack window is placed against this edge, so it always lands next to its
@@ -1956,25 +1499,6 @@ fn leftmost_edge_to_clear_install_px(s: &Shared, core_left_px: f32) -> f32 {
 fn leftmost_edge_to_clear_px(s: &Shared, core_left_px: f32) -> f32 {
     let edges: Vec<f32> = leftmost_pack_edge_px(s, None).into_iter().collect();
     chain_anchor(core_left_px, &edges)
-}
-
-/// The line under a module's settings: what this module does, in its own terms. The
-/// tracked-app sentence is only true of a pack that follows an app, so a helper (the console)
-/// and a mode (idle, killswitch) name their own work instead.
-fn pack_footer(pack: &PackStatus) -> &'static str {
-    match pack.id.as_str() {
-        "console" => {
-            "A cover-art launcher for its pinned games; opens on pad connect, at daemon start, or never."
-        }
-        "idle" => {
-            "Blacks out every screen and mutes every output; any real key ends it. Packs keep switching."
-        }
-        "killswitch" => {
-            "Hides and mutes every running tracked app; the same hotkey brings them back."
-        }
-        _ if pack.applied => "Applied right now.",
-        _ => "Applies when a tracked app starts.",
-    }
 }
 
 /// One pack's own window: enable toggle + its single dropdown.
@@ -2518,7 +2042,7 @@ fn settings_ui(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
             ui.label(RichText::new("Settings").strong().size(16.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if icon_button(ui, 20.0, draw_close).clicked() {
-                    close_settings(&mut shared.lock().unwrap());
+                    shared.lock().unwrap().close_settings();
                     // The root viewport owns the decision to keep this window alive.
                     ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
                 }
@@ -3515,7 +3039,7 @@ fn install_packs_ui(ui: &mut egui::Ui, shared: &Arc<Mutex<Shared>>) {
 
     if close {
         let mut s = shared.lock().unwrap();
-        close_install_packs(&mut s);
+        s.close_install_packs();
         // The root viewport owns the decision to keep this window alive.
         ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
         return;
@@ -3922,84 +3446,6 @@ fn catalog_row(
     ui.add_space(6.0);
 }
 
-/// What the button on a catalog row does.
-#[derive(Debug, PartialEq, Eq)]
-enum PackButton {
-    /// The pack is not installed: download it.
-    Download,
-    /// A newer version is available: update it.
-    Update,
-    /// The installed version is the current one: there is nothing to do.
-    Installed(String),
-}
-
-/// The button a catalog row shows: the catalog's version against the installed one.
-fn pack_button(catalog_version: &str, installed_version: Option<&str>) -> PackButton {
-    match installed_version {
-        None => PackButton::Download,
-        Some(current) if catalog::is_newer(catalog_version, current) => PackButton::Update,
-        Some(current) => PackButton::Installed(current.to_string()),
-    }
-}
-
-/// The one line the settings panel shows after a catalog check: what the repo holds and
-/// which of those packs are out of date. The check is the install-packs window's job, so
-/// the line says what the last check found and never that this window did it.
-///
-/// A pack this daemon is too old to run is not offered: it is neither out of date nor a
-/// pack this daemon could install, so it stays out of the counts below.
-fn catalog_check_summary(
-    catalog: &Result<Vec<CatalogPack>, String>,
-    packs: &[PackStatus],
-) -> String {
-    let entries = match catalog {
-        Err(message) => return format!("Last check failed: {message}"),
-        Ok(entries) => entries,
-    };
-    if entries.is_empty() {
-        return "Last check: the packs repo has no packs.".to_string();
-    }
-    let installable: Vec<&CatalogPack> = entries
-        .iter()
-        .filter(|entry| entry.engine_gate() == EngineGate::Supported)
-        .collect();
-    if installable.is_empty() {
-        return format!(
-            "Last check: {} packs — none can be installed by this daemon",
-            entries.len()
-        );
-    }
-    let available: Vec<String> = installable
-        .iter()
-        .filter(|entry| {
-            packs
-                .iter()
-                .find(|p| p.id == entry.id)
-                .is_some_and(|p| catalog::is_newer(&entry.version, &p.version))
-        })
-        .map(|entry| {
-            let name = if entry.name.is_empty() {
-                &entry.id
-            } else {
-                &entry.name
-            };
-            format!("{name} v{}", entry.version)
-        })
-        .collect();
-    match available.len() {
-        0 => format!("Last check: {} packs — all up to date", installable.len()),
-        1 => format!("Last check: {} is available", available[0]),
-        _ => format!(
-            "Last check: {} packs are out of date: {}",
-            available.len(),
-            available.join(", ")
-        ),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Widgets
-
 fn status_dot(ui: &mut egui::Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
     ui.painter().circle_filled(rect.center(), 5.0, color);
@@ -4050,17 +3496,6 @@ fn draw_close(p: &egui::Painter, r: Rect, c: Color32) {
 
 // ---------------------------------------------------------------------------
 // Helpers
-
-fn fmt_uptime(secs: u64) -> String {
-    let h = secs / 3600;
-    let m = (secs % 3600) / 60;
-    let s = secs % 60;
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m}:{s:02}")
-    }
-}
 
 fn open_folder(path: &PathBuf) {
     // "Reveal logs" may be the first thing a user clicks: make sure the folder exists.
@@ -4176,28 +3611,10 @@ fn request_catalog_repaint(ctx: &egui::Context, shared: &Arc<Mutex<Shared>>) {
 }
 
 
-/// What the SteamGridDB field shows: the key never leaves the daemon, so a key that is set
-/// shows as a row of dots and no key shows a prompt for one. The key in the snapshot is
-/// never read: the field must not be able to show the key back.
-fn sgdb_field_hint(status: Option<&StatusSnapshot>) -> &'static str {
-    if status.is_some_and(|st| st.sgdb_api_key_set) {
-        SGDB_MASK
-    } else {
-        "paste your API key…"
-    }
-}
-
 /// Use the machine's own fonts instead of egui's embedded ones: Segoe UI Variable Text
 /// (Windows 11) → Segoe UI → Arial. Exactly one file is loaded (the first that exists) and
 /// it also backs the monospace family, so nothing extra is kept in memory. It lives in
 /// `fonts.rs`, next to the console band's copy.
-
-fn file_name(path: &str) -> String {
-    std::path::Path::new(path)
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.to_string())
-}
 
 /// Which native dialog to open.
 #[derive(Debug, Clone, Copy)]
@@ -4206,6 +3623,21 @@ enum Picker {
     TrackedApp,
     /// A `pack.json` to install.
     PackJson,
+}
+
+/// The next pack of an "Update all", started only once the daemon has answered for the one
+/// before it. Sequential on purpose: the temp folder holds one verified file per id, and the
+/// user asked for the packs one by one, not all at once. The decision lives in the model
+/// (`next_update_to_start`); this is the egui plumbing around it.
+fn drain_update_queue(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context) {
+    let next = {
+        let mut s = shared.lock().unwrap();
+        next_update_to_start(&mut s)
+    };
+    if let Some(entry) = next {
+        log::info!("catalog: update all, next is {}", entry.id);
+        start_catalog_install(shared, &entry, ctx);
+    }
 }
 
 /// Download one catalog entry on its own thread, then hand the file to the daemon: the App
@@ -4221,54 +3653,6 @@ fn start_catalog_install(shared: &Arc<Mutex<Shared>>, entry: &CatalogPack, ctx: 
     // but wait for the network.
     let url = catalogue_url();
     download_pack_in_background(shared, entry, &url, ctx);
-}
-
-/// The installed packs the repo has a newer version of, as (id, name, version) - the packs
-/// an "Update all" would update. A pack the repo no longer lists, or one this daemon is too
-/// old to run, is not one of them.
-fn outdated_packs(
-    catalog_state: &Option<Result<Vec<CatalogPack>, String>>,
-    packs: &[PackStatus],
-) -> Vec<(String, String, String)> {
-    let Some(Ok(entries)) = catalog_state else {
-        return Vec::new();
-    };
-    entries
-        .iter()
-        .filter(|entry| entry.engine_gate() == EngineGate::Supported)
-        .filter_map(|entry| {
-            let installed = packs.iter().find(|p| p.id == entry.id)?;
-            if !catalog::is_newer(&entry.version, &installed.version) {
-                return None;
-            }
-            let name = if entry.name.is_empty() {
-                entry.id.clone()
-            } else {
-                entry.name.clone()
-            };
-            Some((entry.id.clone(), name, entry.version.clone()))
-        })
-        .collect()
-}
-
-/// The next pack of an "Update all", started only once the daemon has answered for the one
-/// before it. Sequential on purpose: the temp folder holds one verified file per id, and the
-/// user asked for the packs one by one, not all at once.
-fn drain_update_queue(shared: &Arc<Mutex<Shared>>, ctx: &egui::Context) {
-    let next = {
-        let mut s = shared.lock().unwrap();
-        if !s.catalog_installing.is_empty() {
-            return; // the one before this is still coming down
-        }
-        if s.consent.is_some() {
-            return; // one pack at a time: this one is waiting for the user's answer
-        }
-        s.update_queue.pop_front()
-    };
-    if let Some(entry) = next {
-        log::info!("catalog: update all, next is {}", entry.id);
-        start_catalog_install(shared, &entry, ctx);
-    }
 }
 
 /// The download itself, on a worker thread. `url` is the catalogue manifest to read.
@@ -4355,34 +3739,6 @@ fn download_pack_in_background(
     });
 }
 
-/// The catalogue to read: the one the config names, else the official one.
-fn catalogue_url() -> String {
-    let configured = armoury_core::config::load_or_create()
-        .ok()
-        .and_then(|cfg| cfg.catalog_url);
-    catalog::url_or_default(configured.as_deref())
-}
-
-/// The file a catalogue download lands in: the temp folder, under a name only the entry's
-/// own id and kind can make.
-///
-/// The id comes from the network, so it is not trusted with the file system: a name like
-/// `../../x` must not write outside the temp folder. The kind gives the suffix - a pack's
-/// temp file is its pack.json, a helper's is its archive.
-fn catalog_temp_path(id: &str, suffix: &str) -> PathBuf {
-    let safe: String = id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    std::env::temp_dir().join(format!("{}{safe}{suffix}", catalog::TEMP_PREFIX))
-}
-
 /// Run the native picker on a worker thread: the dialog runs its own modal loop, and
 /// keeping it off the egui event thread avoids re-entrancy surprises.
 fn spawn_picker(tx: crossbeam_channel::Sender<Picked>, kind: Picker) {
@@ -4427,31 +3783,6 @@ fn publish_apps(slot: &AppSlot, list: Vec<(String, String)>) {
 /// The latest published list, or `None` while the first refresh has not landed yet.
 fn read_apps(slot: &AppSlot) -> Option<AppList> {
     slot.lock().unwrap().clone()
-}
-
-/// What the picker says when nothing matches. While the list is still being built
-/// "no match" would be a lie: the app may well be running.
-fn no_match_message(ready: bool) -> &'static str {
-    if ready {
-        "No running app matches — it has to be open, or use Browse…"
-    } else {
-        "Looking for running apps…"
-    }
-}
-
-/// How many matches the picker's inline list shows at once.
-const APP_MATCH_ROWS: usize = 8;
-
-/// The line under a list of matches that was cut short: how many matches are not
-/// shown. A list that reads as the whole truth but is not is a lie, so the count is
-/// always said.
-fn more_matches_note(total: usize, shown: usize) -> Option<String> {
-    let more = total.checked_sub(shown)?;
-    if more == 0 {
-        return None;
-    }
-    let word = if more == 1 { "match" } else { "matches" };
-    Some(format!("… {more} more {word} — type to narrow the list"))
 }
 
 /// The worker that keeps the running-app list fresh.
@@ -4857,83 +4188,10 @@ fn probe_width(measure: &dyn Fn(FontKind, &str) -> f32, probe: &WidthProbe) -> f
     w
 }
 
-/// How far the window may sit from the position we asked for before it counts as moved.
-const DRAG_SLACK: f32 = 4.0;
-/// How long the window has to sit away from the position we asked for before it is read
-/// as the user moving it. Our own resize moves the window too, and the OS applies it a
-/// moment later: that gap must never be read as a drag.
-const DRAG_SETTLE: Duration = Duration::from_millis(300);
-
-/// Where the dashboard is expected to be, and how far it got there.
-#[derive(Default, Clone, Copy)]
-struct Placement {
-    /// The position we last asked for.
-    requested: Option<egui::Pos2>,
-    /// The window was seen at the requested position since the last request. Only then can
-    /// a deviation be read as the user moving it.
-    settled: bool,
-    /// When the window was first seen away from the requested position.
-    off_since: Option<Instant>,
-}
-
-impl Placement {
-    /// Remember the position we just asked for. The window is somewhere else until the OS
-    /// applies it, so a mismatch right after this is not a drag.
-    fn request(&mut self, pos: egui::Pos2) {
-        self.requested = Some(pos);
-        self.settled = false;
-        self.off_since = None;
-    }
-}
-
-/// What the window's actual position says.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Spot {
-    /// The window is where it belongs.
-    Home,
-    /// The window is somewhere else, but it may be our own resize still landing.
-    Away,
-    /// The user moved the window: it stays where they put it.
-    Dragged(egui::Pos2),
-}
-
-/// Read the window's actual position. A position that differs from the one we asked for is
-/// not a drag on its own: our own resize moves the window too, and the OS applies it a
-/// moment later. The window has to sit away from the requested position for `DRAG_SETTLE`,
-/// and only after it has been where we asked for it, before it counts as the user moving
-/// it.
-fn classify(place: &mut Placement, pos: egui::Pos2, pinned: bool, now: Instant) -> Spot {
-    let Some(req) = place.requested else {
-        return Spot::Home;
-    };
-    if (pos - req).length() <= DRAG_SLACK {
-        place.settled = true;
-        place.off_since = None;
-        return Spot::Home;
-    }
-    if pinned {
-        // The window sits in the corner of the work area: that is where it belongs, whatever
-        // the position we asked for was.
-        place.off_since = None;
-        return Spot::Home;
-    }
-    if !place.settled {
-        // The window has not been where we asked for it since the last request: this is our
-        // own resize still being applied, not a drag.
-        place.off_since = None;
-        return Spot::Away;
-    }
-    let since = *place.off_since.get_or_insert(now);
-    if now.saturating_duration_since(since) >= DRAG_SETTLE {
-        place.off_since = None;
-        return Spot::Dragged(pos);
-    }
-    Spot::Away
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use armoury_core::status::{RunState, StatusSnapshot};
     use std::io::Read;
 
     /// A pack as the dashboard sees it.
@@ -6203,7 +5461,7 @@ mod tests {
         s.chain.push(ChainItem::Settings);
         s.chain.push(ChainItem::InstallPacks);
         s.chain_place.insert(ChainItem::InstallPacks, Placement::default());
-        close_install_packs(&mut s);
+        s.close_install_packs();
         assert!(!s.install_packs_open);
         // The settings stays in the chain, the install-packs window is gone.
         assert_eq!(s.chain, vec![ChainItem::Settings]);
@@ -6814,7 +6072,7 @@ mod tests {
         s.chain.push(ChainItem::Settings);
         s.chain.push(ChainItem::InstallPacks);
         s.chain_place.insert(ChainItem::Settings, Placement::default());
-        close_settings(&mut s);
+        s.close_settings();
         assert!(!s.settings_open);
         // The install-packs window stays in the chain, the settings window is gone.
         assert_eq!(s.chain, vec![ChainItem::InstallPacks]);

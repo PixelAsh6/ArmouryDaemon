@@ -32,6 +32,7 @@ mod pick;
 mod script;
 mod trust;
 mod ui;
+mod ui_model;
 mod update;
 mod watch;
 
