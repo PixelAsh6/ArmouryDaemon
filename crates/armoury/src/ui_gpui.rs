@@ -33,14 +33,15 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-const BG: u32 = 0x15161a;
-const SURFACE: u32 = 0x1d1f26;
-const TEXT: u32 = 0xe8ecf4;
-const MUTED: u32 = 0x8b90a0;
-const ACCENT: u32 = 0xa76cff;
-const GREEN: u32 = 0x34d399;
-const AMBER: u32 = 0xfbbf24;
-const BLUE: u32 = 0x60a5fa;
+pub(crate) const BG: u32 = 0x15161a;
+pub(crate) const SURFACE: u32 = 0x1d1f26;
+pub(crate) const TEXT: u32 = 0xe8ecf4;
+pub(crate) const MUTED: u32 = 0x8b90a0;
+pub(crate) const ACCENT: u32 = 0xa76cff;
+pub(crate) const GREEN: u32 = 0x34d399;
+pub(crate) const AMBER: u32 = 0xfbbf24;
+pub(crate) const BLUE: u32 = 0x60a5fa;
+pub(crate) const RED: u32 = 0xf87171;
 
 const APPLIED_MARKER: &str = "· applied";
 const NOTE_MARKER: &str = "!";
@@ -69,8 +70,8 @@ enum AppEvent {
 
 /// Everything the dashboard renders from, shared with the worker threads the
 /// same way the egui shell shares its `Shared`.
-struct Shell {
-    shared: Arc<Mutex<Shared>>,
+pub(crate) struct Shell {
+    pub(crate) shared: Arc<Mutex<Shared>>,
     /// Pipe writer: the dashboard's requests leave through here.
     out: Mutex<Box<dyn Write + Send>>,
     apps: AppSlot,
@@ -80,7 +81,7 @@ struct Shell {
 }
 
 impl Shell {
-    fn request(&self, req: &Request) {
+    pub(crate) fn request(&self, req: &Request) {
         let mut out = self.out.lock().unwrap();
         if let Err(e) = write_msg(&mut *out, req) {
             log::warn!("failed to send request: {e}");
@@ -95,11 +96,76 @@ struct Dashboard {
     search: Entity<TextField>,
     /// The dropdown a pack row has open: (pack id, setting key).
     open_dropdown: Option<(String, String)>,
+    /// The settings window, weakly: it clears itself when the window goes.
+    settings: Option<gpui::WeakEntity<crate::ui_gpui_settings::SettingsView>>,
 }
 
 impl Dashboard {
     fn request(&self, req: &Request) {
         self.shell.request(req);
+    }
+
+    /// Open the settings window: to the dashboard's left in the chain, sized
+    /// from its own content. One at a time.
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .settings
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .is_some()
+        {
+            return;
+        }
+        self.shell.shared.lock().unwrap().settings_open = true;
+        let dash = window.bounds();
+        let scale = system_scale();
+        let Some((left, top, right, bottom)) = work_area_physical_px() else {
+            return;
+        };
+        let work = EguiRect {
+            min: eframe::egui::pos2(left as f32, top as f32),
+            max: eframe::egui::pos2(right as f32, bottom as f32),
+        };
+        // A first guess at the size, replaced by the measured one on the
+        // window's first render.
+        let guess_w = 360.0 * scale;
+        let guess_h = 420.0 * scale;
+        let pos = place_left_px_in(
+            work,
+            dash.left().to_f64() as f32,
+            dash.bottom().to_f64() as f32,
+            eframe::egui::vec2(guess_w, guess_h),
+        );
+        let bounds = Bounds {
+            origin: point(px(pos.x), px(pos.y)),
+            size: size(px(guess_w), px(guess_h)),
+        };
+        let shell = Arc::clone(&self.shell);
+        let opening = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    appears_transparent: true,
+                    title: Some("Settings".into()),
+                    ..Default::default()
+                }),
+                focus: true,
+                ..Default::default()
+            },
+            move |window, cx| cx.new(|cx| crate::ui_gpui_settings::SettingsView::new(shell, window, cx)),
+        );
+        cx.spawn(async move |this, cx| {
+            let Ok(handle) = opening.await else {
+                return;
+            };
+            let Ok(entity) = handle.entity(cx) else {
+                return;
+            };
+            let _ = this.update(cx, |this, _| {
+                this.settings = Some(entity.downgrade());
+            });
+        })
+        .detach();
     }
 
     /// Apply one app event to the model. `wake` asks for a redraw.
@@ -276,6 +342,18 @@ impl Render for Dashboard {
                             .flex()
                             .flex_row()
                             .gap_1()
+                            .child(
+                                div()
+                                    .id("open-settings")
+                                    .text_size(px(14.0))
+                                    .px(px(8.0))
+                                    .text_color(rgb(MUTED))
+                                    .hover(|s| s.text_color(rgb(TEXT)))
+                                    .on_click(cx.listener(|this, _ev, window, cx| {
+                                        this.open_settings(window, cx);
+                                    }))
+                                    .child("Settings"),
+                            )
                             .child(
                                 div()
                                     .window_control_area(WindowControlArea::Close)
@@ -829,12 +907,13 @@ pub fn run() {
                 cx.new(|cx| {
                     // The picker's search field: an editable entity; the
                     // dashboard observes it so the filter tracks typing.
-                    let search = cx.new(|cx| TextField::new("search apps", cx));
+                    let search = cx.new(|cx| TextField::new("search apps", "", cx));
                     cx.observe(&search, |_, _, cx| cx.notify()).detach();
                     let dashboard = Dashboard {
                         shell,
                         search,
                         open_dropdown: None,
+                        settings: None,
                     };
                     // Drain the events on the entity: each one applies to the
                     // model and wakes the window.

@@ -53,6 +53,33 @@ pub(crate) const UI_MARGIN: f32 = 0.0;
 /// The gap between the windows of the chain, in physical pixels: always 5, whatever the
 /// display's scale is.
 pub(crate) const CHAIN_GAP_PX: f32 = 5.0;
+
+/// Open a folder in Explorer, creating it first: "Reveal logs" may be the first thing a
+/// user clicks.
+pub(crate) fn open_folder(path: &PathBuf) {
+    let _ = std::fs::create_dir_all(path);
+    if let Err(e) = std::process::Command::new("explorer").arg(path).spawn() {
+        log::warn!("failed to open {}: {e}", path.display());
+    }
+}
+
+/// The packs folder the daemon reads and writes: beside the executable (the install
+/// folder), otherwise the repository root of a dev build. Mirrors the daemon's search order.
+pub(crate) fn packs_dir() -> PathBuf {
+    if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+        let beside = dir.join("packs");
+        if beside.is_dir() {
+            return beside;
+        }
+        if let Some(repo) = dir.parent().and_then(|d| d.parent()).map(|d| d.join("packs"))
+            && repo.is_dir()
+        {
+            return repo;
+        }
+        return beside;
+    }
+    PathBuf::from("packs")
+}
 /// The chain's margin from the work area's edges, in physical pixels.
 pub(crate) const UI_MARGIN_PX: f32 = 0.0;
 /// The Packs section's empty state: nothing is installed yet, and the catalogue is one

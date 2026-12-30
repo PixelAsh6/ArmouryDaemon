@@ -3501,32 +3501,6 @@ fn draw_close(p: &egui::Painter, r: Rect, c: Color32) {
 // ---------------------------------------------------------------------------
 // Helpers
 
-fn open_folder(path: &PathBuf) {
-    // "Reveal logs" may be the first thing a user clicks: make sure the folder exists.
-    let _ = std::fs::create_dir_all(path);
-    if let Err(e) = std::process::Command::new("explorer").arg(path).spawn() {
-        log::warn!("failed to open {}: {e}", path.display());
-    }
-}
-
-/// The packs folder the daemon reads and writes: beside the executable (the install
-/// folder), otherwise the repository root of a dev build. Mirrors the daemon's search order.
-fn packs_dir() -> PathBuf {
-    if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
-        let beside = dir.join("packs");
-        if beside.is_dir() {
-            return beside;
-        }
-        if let Some(repo) = dir.parent().and_then(|d| d.parent()).map(|d| d.join("packs"))
-            && repo.is_dir()
-        {
-            return repo;
-        }
-        return beside;
-    }
-    PathBuf::from("packs")
-}
-
 /// Actual top-left of one of our own windows, straight from the OS (physical pixels).
 /// egui's cached `outer_rect` is optimistic right after a move, so placement is
 /// confirmed against the OS before a window is revealed.

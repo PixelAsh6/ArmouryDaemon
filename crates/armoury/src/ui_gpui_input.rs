@@ -35,6 +35,7 @@ actions!(
         Paste,
         Cut,
         Copy,
+        Commit,
     ]
 );
 
@@ -55,6 +56,8 @@ pub(crate) fn bind_text_keys(cx: &mut App) {
         KeyBinding::new("ctrl-x", Cut, None),
         KeyBinding::new("home", Home, None),
         KeyBinding::new("end", End, None),
+        // Enter commits inside a field only; it stays free elsewhere.
+        KeyBinding::new("enter", Commit, Some("TextInput")),
     ]);
 }
 
@@ -71,13 +74,16 @@ pub(crate) struct TextField {
     last_layout: Option<ShapedLine>,
     last_bounds: Option<gpui::Bounds<Pixels>>,
     is_selecting: bool,
+    /// Enter commits a number box: the owner validates, sends its request and
+    /// returns the canonical text to put back (`None` keeps the text as-is).
+    pub(crate) on_commit: Option<Box<dyn Fn(&str, &mut Window, &mut App) -> Option<String>>>,
 }
 
 impl TextField {
-    pub(crate) fn new(placeholder: &str, cx: &mut Context<Self>) -> Self {
-        Self {
+    pub(crate) fn new(placeholder: &str, content: &str, cx: &mut Context<Self>) -> Self {
+        let mut field = Self {
             focus_handle: cx.focus_handle(),
-            content: "".into(),
+            content: content.into(),
             placeholder: placeholder.into(),
             selected_range: 0..0,
             selection_reversed: false,
@@ -85,17 +91,24 @@ impl TextField {
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
-        }
+            on_commit: None,
+        };
+        field.selected_range = field.content.len()..field.content.len();
+        field
     }
 
     /// Empty the field (the picker clears it after a pick).
     pub(crate) fn clear(&mut self, cx: &mut Context<Self>) {
-        self.content = "".into();
-        self.selected_range = 0..0;
+        self.reset_text("", cx);
+    }
+
+    /// Replace the whole text (the canonical value after a commit); the
+    /// cursor parks at the end.
+    pub(crate) fn reset_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.content = text.into();
+        self.selected_range = self.content.len()..self.content.len();
         self.selection_reversed = false;
         self.marked_range = None;
-        self.last_layout = None;
-        self.last_bounds = None;
         cx.notify();
     }
 
@@ -212,6 +225,19 @@ impl TextField {
             ));
             self.replace_text_in_range(None, "", window, cx)
         }
+    }
+
+    fn commit(&mut self, _: &Commit, window: &mut Window, cx: &mut Context<Self>) {
+        let replacement = self
+            .on_commit
+            .as_ref()
+            .and_then(|commit| commit(&self.content, window, cx));
+        if let Some(new) = replacement {
+            self.content = new.into();
+            self.selected_range = self.content.len()..self.content.len();
+            self.selection_reversed = false;
+        }
+        cx.notify();
     }
 
     fn move_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
@@ -688,6 +714,7 @@ impl Render for TextField {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::commit))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
