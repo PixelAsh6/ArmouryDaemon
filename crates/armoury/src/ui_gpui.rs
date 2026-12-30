@@ -12,6 +12,7 @@
 //! send), and a task on the dashboard entity applies them to the model and
 //! wakes the window. The uptime row wakes once a second.
 
+use crate::ui_gpui_input::TextField;
 use crate::ui_model::*;
 use armoury_core::config::TrackedApp;
 use armoury_core::protocol::{read_msg, write_msg, Request, Response};
@@ -20,8 +21,8 @@ use eframe::egui::Rect as EguiRect;
 use futures::channel::mpsc::{self};
 use futures::StreamExt;
 use gpui::{
-    div, point, prelude::*, px, rgb, size, App as GpuiApp, Application, Bounds, Context, Pixels,
-    SharedString, TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowOptions,
+    div, point, prelude::*, px, rgb, size, App as GpuiApp, Application, Bounds, Context, Entity,
+    Pixels, SharedString, TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowOptions,
 };
 use gpui_platform_windows::WindowsPlatform;
 use interprocess::local_socket::{prelude::*, ConnectOptions, GenericNamespaced};
@@ -71,7 +72,7 @@ enum AppEvent {
 struct Shell {
     shared: Arc<Mutex<Shared>>,
     /// Pipe writer: the dashboard's requests leave through here.
-    out: Mutex<Box<dyn Write>>,
+    out: Mutex<Box<dyn Write + Send>>,
     apps: AppSlot,
     apps_worker: AppListWorker,
     /// Native file-dialog results come back through here.
@@ -90,8 +91,8 @@ impl Shell {
 /// The dashboard's root view.
 struct Dashboard {
     shell: Arc<Shell>,
-    /// Search text for the running-app picker.
-    pick_query: String,
+    /// Search field for the running-app picker.
+    search: Entity<TextField>,
     /// The dropdown a pack row has open: (pack id, setting key).
     open_dropdown: Option<(String, String)>,
 }
@@ -227,7 +228,7 @@ impl Render for Dashboard {
                 .as_ref()
                 .map(|st| st.packs.clone())
                 .unwrap_or_default();
-            let paused = s.status.as_ref().map_or(false, |st| st.paused);
+            let paused = s.status.as_ref().is_some_and(|st| st.paused);
             let console_open = s
                 .status
                 .as_ref()
@@ -240,7 +241,12 @@ impl Render for Dashboard {
             )
         };
 
-        let query = self.pick_query.trim().to_ascii_lowercase();
+        let query = self
+            .search
+            .read(cx)
+            .content
+            .trim()
+            .to_ascii_lowercase();
         let picker_open = !query.is_empty();
         // the walk runs only while the picker can show results
         self.shell.apps_worker.set_demand(picker_open);
@@ -355,20 +361,9 @@ impl Render for Dashboard {
                     .gap_2()
                     .px(px(8.0))
                     .pb(px(4.0))
-                    // The search field becomes a real text input with the settings
-                    // step (the example's TextInput port); until then Browse is the
-                    // way to add an app, and the filter reads its future state.
-                    .child(
-                        div()
-                            .flex_1()
-                            .bg(rgb(SURFACE))
-                            .rounded(px(4.0))
-                            .px(px(6.0))
-                            .py(px(4.0))
-                            .text_size(px(15.0))
-                            .text_color(rgb(MUTED))
-                            .child("search runs from the settings step (text input lands then)"),
-                    )
+                    // The editable search field (the gpui input example,
+                    // ported); the filter above reads its entity.
+                    .child(self.search.clone())
                     .child(
                         div()
                             .id("browse-app")
@@ -421,12 +416,12 @@ impl Render for Dashboard {
                             .px(px(8.0))
                             .py(px(2.0))
                             .text_size(px(15.0))
-                            .on_click(cx.listener(move |this, _ev, _window, _cx| {
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
                                 this.request(&Request::AddTrackedApp {
                                     name: name_owned.clone(),
                                     exe: exe_owned.clone(),
                                 });
-                                this.pick_query.clear();
+                                this.search.update(cx, |field, cx| field.clear(cx));
                             }))
                             .child(name_for_child)
                             .into_any_element(),
@@ -784,7 +779,7 @@ pub fn run() {
             module_versions_requested: true,
             ..Default::default()
         })),
-        out: Mutex::new(Box::new(send_half) as Box<dyn Write>),
+        out: Mutex::new(Box::new(send_half) as Box<dyn Write + Send>),
         apps,
         apps_worker,
         pick_tx: Some(pick_tx.clone()),
@@ -816,9 +811,10 @@ pub fn run() {
 
     let platform = WindowsPlatform::new(false).expect("windows platform");
     Application::with_platform(Rc::new(platform)).run(move |cx: &mut GpuiApp| {
+        crate::ui_gpui_input::bind_text_keys(cx);
         let bounds = dashboard_bounds();
         let shell = Arc::clone(&shell);
-        let _ = cx.open_window(
+        cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
@@ -831,9 +827,13 @@ pub fn run() {
             },
             move |_, cx| {
                 cx.new(|cx| {
+                    // The picker's search field: an editable entity; the
+                    // dashboard observes it so the filter tracks typing.
+                    let search = cx.new(|cx| TextField::new("search apps", cx));
+                    cx.observe(&search, |_, _, cx| cx.notify()).detach();
                     let dashboard = Dashboard {
                         shell,
-                        pick_query: String::new(),
+                        search,
                         open_dropdown: None,
                     };
                     // Drain the events on the entity: each one applies to the
