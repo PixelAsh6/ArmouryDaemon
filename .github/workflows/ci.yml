@@ -50,17 +50,19 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install the Rust toolchain
-        # The toolchain is pinned to 1.98.0 and not to "stable": stable moves to a new
+        # The toolchain is pinned to 1.100.1 and not to "stable": stable moves to a new
         # release every six weeks, so two runs of the same commit can be built by
         # different compilers. This workflow hands over the release build as an artefact to
         # test and the release workflow publishes that same source later, so the binary
         # that was tested has to be the binary that ships: only a pinned toolchain says so.
-        # The workspace asks for rust-version = "1.95" (the minimum supported version);
-        # the pin is above it and does not change it. There is no rust-toolchain.toml.
+        # 1.100.x is what the gpui 0.3.0 line pins (its own rust-toolchain.toml), so the
+        # GUI port builds with the same compiler locally and in CI. The workspace asks for
+        # rust-version = "1.95" (the minimum supported version); the pin is above it and
+        # does not change it. There is no rust-toolchain.toml.
         # The host target is x86_64-pc-windows-msvc, the one the Windows runners are set up
         # for; the MSVC toolchain and the Windows SDK (rc.exe) come with the runner image,
         # so the action asks for no components.
-        uses: dtolnay/rust-toolchain@1.98.0
+        uses: dtolnay/rust-toolchain@1.100.1
 
       - name: Find the Windows resource compiler (rc.exe)
         shell: pwsh

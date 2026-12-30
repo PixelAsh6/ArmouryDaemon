@@ -2,6 +2,13 @@
 /target
 **/target
 
+# Agent and tooling dirs: machine-local, never versioned (see the global rules)
+/.claude/
+/.ai/
+/.opencode/
+/.agents/
+/.serena/
+
 # Local VibeWise learning notes (not versioned)
 .vibe-wise/
 
