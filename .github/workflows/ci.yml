@@ -17,6 +17,7 @@ on:
   push:
     branches:
       - main
+      - gpui
     tags:
       - 'v*'
   pull_request:
